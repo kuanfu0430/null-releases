@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/insta
 null
 ```
 
-第一次開會帶你選 provider、登入、選預設模型與推理強度。daemon 會自動啟動。
+第一次開會帶你選 provider、登入、選預設模型與推理強度。內建 Anthropic、OpenAI、ChatGPT 訂閱、Google Gemini；其他服務商或本機模型選「新增自訂服務商」，填網址與 API key。Gemini 還沒有用真實服務測試過。daemon 會自動啟動。
 
 ## 升級
 
