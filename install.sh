@@ -16,6 +16,8 @@ set -eu
 
 REPO=kuanfu0430/null-releases
 MARK='# null-install'
+# 可能有標記行的設定檔（在 $HOME 底下）。.zshrc 是 0.2.0 最初的安裝腳本與改名前的舊版寫的，現在 zsh 寫 .zshenv。
+RC_FILES='.zshenv .zshrc .bashrc .profile'
 # 改名前的產品名，只給搬移用；其他地方一律用 $OLD（cargo xtask check-rename 只放行這一行）。
 OLD=nullclaw
 SCRIPT_URL=https://raw.githubusercontent.com/$REPO/main/install.sh
@@ -34,6 +36,7 @@ committed=  # 新版已就位：之後失敗不再還原，往前走完
 finished=   # 正常結束，或已經說明過失敗原因
 removing=   # 正在解除安裝（中途結束時不還原，請用戶重跑）
 left=       # 沒能清掉的舊版項目
+via=        # 用哪一種環境找到 daemon 的（見 with）；空的是目前的環境
 
 say() {
 	printf '%s\n' "$*"
@@ -68,11 +71,37 @@ unit_file() {
 	esac
 }
 
-# <名稱>：裝成 systemd user 服務、而且正在執行。
+# <指令…>：用 $via 的環境執行。socket 與 systemd user 的位置都看 XDG_RUNTIME_DIR，而這個腳本可能從沒有它的環境執行（cron、
+# `ssh 主機 '…'`），daemon 當初也可能是從那種環境啟動的（ARC-D31）。
+with() {
+	case $via in
+	run) env XDG_RUNTIME_DIR="/run/user/$(id -u)" "$@" ;;
+	none) env -u XDG_RUNTIME_DIR "$@" ;;
+	*) "$@" ;;
+	esac
+}
+
+# <名稱>：這個 HOME 的資料庫鎖（ARC-1）。
+lock_file() {
+	printf '%s\n' "$HOME/.local/share/$1/${1}d.lock"
+}
+
+# <名稱>：這個 HOME 的 daemon 裝成 systemd user 服務、而且正在執行。systemd 只有一份，同名的服務可能是別的 HOME 的（這裡也有
+# unit 檔，但 systemd 讀的不是這一份），所以要看它的主程序是不是開著這個 HOME 的鎖檔。是的話記下 $pid。
 service_active() {
 	[ -f "$(unit_file "$1")" ] &&
 		command -v systemctl >/dev/null 2>&1 &&
-		systemctl --user is-active --quiet "$1.service" </dev/null >/dev/null 2>&1
+		with systemctl --user is-active --quiet "$1.service" </dev/null >/dev/null 2>&1 || return 1
+	pid=$(with systemctl --user show -p MainPID "$1.service" </dev/null 2>/dev/null | sed -n 's/^MainPID=//p')
+	if [ -z "$pid" ]; then # 問不到主程序，改看連到的是不是自己的
+		daemon_running "$1"
+		return
+	fi
+	lock=$(lock_file "$1")
+	for fd in "/proc/$pid/fd"/*; do
+		[ ! "$fd" -ef "$lock" ] || return 0
+	done
+	return 1
 }
 
 # 單引號包起來，給印出的指令用。
@@ -80,21 +109,70 @@ quote() {
 	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# 登入時 ~/.profile 自己就會把 ~/.local/bin 加進 PATH（Debian、Ubuntu 的預設 .profile）。這時再寫一行，登入後 PATH
-# 會有兩個相同的項目（.profile 先載入 .bashrc、再自己加一次，M6-A-r1#2）。zsh 不讀 .profile；bash 有
-# .bash_profile 或 .bash_login 時也不讀。
+# 登入時 ~/.profile 自己就會把 ~/.local/bin 加進 PATH（Debian、Ubuntu 的預設 .profile）；註解與標記行不算。
 profile_adds() {
-	[ "$dir" = "$HOME/.local/bin" ] && [ -f "$HOME/.profile" ] || return 1
-	case ${SHELL:-} in
-	*/zsh) return 1 ;;
-	*/bash) [ ! -e "$HOME/.bash_profile" ] && [ ! -e "$HOME/.bash_login" ] || return 1 ;;
-	esac
-	grep -vF "$MARK" "$HOME/.profile" | grep -q '[.]local/bin'
+	[ "$dir" = "$HOME/.local/bin" ] && [ -f "$HOME/.profile" ] &&
+		sed "/^[[:space:]]*#/d; /$MARK/d" "$HOME/.profile" 2>/dev/null | grep -q '[.]local/bin'
 }
 
-# <名稱>：這個安裝目錄的程式看得到執行中的 daemon。
+# <設定檔>：還沒有標記行就加上 $line。寫不進去時不中止，記下來最後說明。
+add_path() {
+	if [ -f "$1" ] && grep -qF "$MARK" "$1" 2>/dev/null; then
+		return 0
+	fi
+	gap=
+	if [ -s "$1" ] && [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then
+		gap=$nl
+	fi
+	if { printf '%s%s\n' "$gap" "$line" >>"$1"; } 2>/dev/null; then
+		wrote="$wrote  $1$nl"
+	else
+		unwritten="$unwritten  $1$nl"
+	fi
+}
+
+# <名稱>：這個安裝目錄的程式連得到這個 HOME 的 daemon。socket 的位置可能和別的 HOME 共用（相同的 XDG_RUNTIME_DIR、/run/user
+# 底下），連到的不一定是自己的，所以一律核對它用的資料庫；不是自己的不能去停它（REL-D7）。是的話記下 $pid。
 daemon_running() {
-	[ -x "$dir/$1" ] && "$dir/$1" daemon status </dev/null >/dev/null 2>&1
+	[ -x "$dir/$1" ] || return 1
+	seen=$(with "$dir/$1" daemon status </dev/null 2>/dev/null) || return 1
+	pid=$(printf '%s\n' "$seen" | sed -n 's/^pid //p')
+	db=$(printf '%s\n' "$seen" | sed -n 's/^db //p')
+	if [ -z "$db" ]; then # 沒有印資料庫的無從核對，只認目前環境連到的
+		[ -z "$via" ]
+		return
+	fi
+	[ "$db" = "$HOME/.local/share/$1/$1.db" ] || [ "$db" -ef "$HOME/.local/share/$1/$1.db" ]
+}
+
+# <名稱>：找這個 HOME 執行中的 daemon，依序用目前的環境、/run/user/<uid>、沒有 XDG_RUNTIME_DIR 三種試。找到時記下 $via、$pid 與
+# 啟動方式 $mode。先找服務：0.2.1 起的 null 不管哪種環境都連得到 daemon（ARC-D31），連得到不代表這個環境也找得到 systemd。
+reach() {
+	prev=$via
+	for mode in service cli; do
+		for via in '' run none; do
+			case $via in
+			run) [ -d "/run/user/$(id -u)" ] || continue ;;
+			none) [ -n "${XDG_RUNTIME_DIR:-}" ] || continue ;;
+			esac
+			case $mode in
+			service) ! service_active "$1" || return 0 ;;
+			cli) ! daemon_running "$1" || return 0 ;;
+			esac
+		done
+	done
+	via=$prev
+	return 1
+}
+
+# <鎖檔>：還有程序握著它。
+locked() {
+	[ -f "$1" ] && command -v flock >/dev/null 2>&1 && ! flock -n "$1" true
+}
+
+# <名稱>：資料庫鎖還被握著，也就是這個 HOME 的 daemon 還在，不管連不連得到（ARC-1）。
+held() {
+	locked "$(lock_file "$1")"
 }
 
 # 停機前記下的 daemon（$pid、$exe）還在不在。比對執行檔，避免 PID 被別的程序重用。
@@ -106,24 +184,26 @@ alive() {
 # 從下指令前就記下啟動方式，之後不論怎麼中止，都會把它啟動回來。
 stop_running() {
 	[ -x "$dir/$1" ] || return 0
-	if service_active "$1"; then
-		mode=service
-	elif daemon_running "$1"; then
-		mode=cli
-	else
+	if ! reach "$1"; then
+		held "$1" || return 0
+		# 還在跑，但三種環境都連不到（例如 socket 檔被刪）。0.2.1 起的 null 會照鎖檔找到它、用訊號停掉；舊的做不到，就不能換檔。
+		say "停止連不上的 daemon…"
+		timeout 120 "$dir/$1" daemon stop </dev/null >/dev/null 2>&1 && ! held "$1" ||
+			die "daemon 還在執行，但從這個終端機連不到它；請在原本啟動它的環境執行 $1 daemon stop，再重新執行這個腳本。目前的安裝沒有動"
+		was=$1
+		restart=cli
 		return 0
 	fi
-	pid=$("$dir/$1" daemon status </dev/null 2>/dev/null | awk '$1 == "pid" { print $2; exit }')
 	exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
 	was=$1
 	restart=$mode
 	stopped=1
 	if [ "$mode" = service ]; then
 		say "停止 daemon（systemd user 服務 $1.service）…"
-		timeout 120 systemctl --user stop "$1.service" </dev/null >/dev/null 2>&1 || stopped=
+		with timeout 120 systemctl --user stop "$1.service" </dev/null >/dev/null 2>&1 || stopped=
 	else
 		say "停止執行中的 daemon…"
-		timeout 120 "$dir/$1" daemon stop </dev/null >/dev/null 2>&1 || stopped=
+		with timeout 120 "$dir/$1" daemon stop </dev/null >/dev/null 2>&1 || stopped=
 	fi
 	[ -n "$stopped$pid" ] || die "無法停止 daemon；目前的安裝沒有動"
 	n=0
@@ -141,20 +221,23 @@ start_again() {
 	started=1
 	if ! daemon_running "$was"; then
 		case $restart in
-		service) systemctl --user start "$was.service" </dev/null || started= ;;
-		cli) "$dir/$was" daemon start </dev/null || started= ;;
+		service) with systemctl --user start "$was.service" </dev/null || started= ;;
+		cli) with "$dir/$was" daemon start </dev/null || started= ;;
 		esac
 	fi
 	restart=
 	[ -n "$started" ]
 }
 
-# <設定檔> <sed 指令>：改寫 shell 設定檔（保留原檔的權限與連結）。
+# <設定檔> <sed 指令>：改寫 shell 設定檔（保留原檔的權限與連結）。寫不進去就記下來，回傳失敗。
 edit_rc() {
+	edited=1
 	if ! { sed "$2" "$1" >"$1.null.$$" && cat "$1.null.$$" >"$1"; } 2>/dev/null; then
+		edited=
 		left="$left  $1 裡的 PATH 設定$nl"
 	fi
 	rm -f "$1.null.$$"
+	[ -n "$edited" ]
 }
 
 # 可能有舊版目錄的上層：設定、資料、狀態（log 可用 XDG_STATE_HOME 換位置）。只列還有舊名目錄的。
@@ -230,10 +313,8 @@ EOF
 	if exists "$unit" && ! { [ -x "$dir/$OLD" ] && unit_ours "$unit"; }; then
 		die "$unit 不是 $dir/$OLD 安裝的服務；請先自行停止並移除它（舊版在別的目錄時，用 NULL_INSTALL_DIR 指定那個目錄），再重新安裝；舊版沒有動"
 	fi
-	# 舊 daemon 在跑、但從這裡連不到（例如 XDG_RUNTIME_DIR 不同）：不能在它底下搬資料。
-	lock=$HOME/.local/share/$OLD/${OLD}d.lock
-	if [ -f "$lock" ] && command -v flock >/dev/null 2>&1 && ! flock -n "$lock" true &&
-		! service_active "$OLD" && ! daemon_running "$OLD"; then
+	# 舊 daemon 在跑、但從這裡連不到：不能在它底下搬資料。
+	if held "$OLD" && ! reach "$OLD"; then
 		die "舊版 daemon 還在執行，但從這個終端機連不到它；請在原本啟動它的環境停止後，再重新安裝；舊版沒有動"
 	fi
 }
@@ -270,7 +351,7 @@ EOF
 # 提交前中止：拿掉這次裝的服務檔與程式，把改過的名稱照相反的順序改回去。
 undo() {
 	if [ -n "$unit_added" ]; then
-		"$dir/null" service uninstall </dev/null >/dev/null 2>&1 || true
+		with "$dir/null" service uninstall </dev/null >/dev/null 2>&1 || true
 		reload_units
 	fi
 	for b in $added; do
@@ -292,7 +373,9 @@ EOF
 # 沒做完就結束：提交前還原，提交後往前走；原本在跑的 daemon 都要啟動回來。解除安裝不還原，照實說明做到哪裡。
 settle() {
 	if [ -n "$removing" ]; then
-		if [ -z "$restart" ]; then
+		if [ -z "$restart" ] && held null; then
+			state="daemon 還在執行"
+		elif [ -z "$restart" ]; then
 			state="daemon 已停止"
 		elif start_again >&2; then
 			state="daemon 還在執行"
@@ -320,7 +403,7 @@ settle() {
 
 reload_units() {
 	if command -v systemctl >/dev/null 2>&1; then
-		systemctl --user daemon-reload </dev/null >/dev/null 2>&1 || true
+		with systemctl --user daemon-reload </dev/null >/dev/null 2>&1 || true
 	fi
 }
 
@@ -335,20 +418,24 @@ drop() {
 remove_old() {
 	unit=$(unit_file "$OLD")
 	if exists "$unit"; then
-		"$dir/$OLD" service uninstall </dev/null >/dev/null 2>&1 || left="$left  $unit$nl"
+		with "$dir/$OLD" service uninstall </dev/null >/dev/null 2>&1 || left="$left  $unit$nl"
 		reload_units
 	fi
-	# 舊 daemon 停止後還留著 socket 鎖；沒有 XDG_RUNTIME_DIR 時 socket 在狀態目錄，已跟著改名。
+	# 舊 daemon 停止後還留著 socket 鎖；沒有 XDG_RUNTIME_DIR 時 socket 在狀態目錄，已跟著改名。自己的已經停了，socket 鎖還被握著
+	# 就是別的 HOME 正在用同一個位置，不能刪。
 	run=${XDG_RUNTIME_DIR:-$HOME/.local/state}/$OLD
-	drop "$HOME/.local/share/null/${OLD}d.lock" "$run/${OLD}d.sock" "$run/${OLD}d.sock.lock" "$run/client-start.lock" \
-		"$HOME/.local/state/null/${OLD}d.sock" "$HOME/.local/state/null/${OLD}d.sock.lock"
-	rmdir "$run" 2>/dev/null || true
-	for f in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+	drop "$HOME/.local/share/null/${OLD}d.lock" "$HOME/.local/state/null/${OLD}d.sock" "$HOME/.local/state/null/${OLD}d.sock.lock"
+	if ! locked "$run/${OLD}d.sock.lock"; then
+		drop "$run/${OLD}d.sock" "$run/${OLD}d.sock.lock" "$run/client-start.lock"
+		rmdir "$run" 2>/dev/null || true
+	fi
+	for f in $RC_FILES; do
+		f=$HOME/$f
 		if [ -f "$f" ] && grep -qF "# $OLD-install" "$f"; then
 			if grep -qF "$MARK" "$f"; then
-				edit_rc "$f" "/# $OLD-install/d"
+				edit_rc "$f" "/# $OLD-install/d" || true
 			else
-				edit_rc "$f" "s/# $OLD-install/$MARK/"
+				edit_rc "$f" "s/# $OLD-install/$MARK/" || true
 			fi
 		fi
 	done
@@ -471,7 +558,7 @@ install() {
 	# 舊版裝成服務的：先裝好新服務檔才算提交，之後才移除舊的，任何時候都至少有一份有效的服務檔
 	if [ -n "$moved" ] && exists "$(unit_file "$OLD")"; then
 		exists "$(unit_file null)" || unit_added=1
-		"$dir/null" service install </dev/null >/dev/null || die "無法把新版裝成服務"
+		with "$dir/null" service install </dev/null >/dev/null || die "無法把新版裝成服務"
 		reload_units
 	fi
 	committed=1
@@ -486,32 +573,35 @@ install() {
 		esac
 	fi
 
-	# 6. PATH：已在 PATH、或登入設定本來就會加入時不寫；寫的那一行自己也先看 PATH 裡有沒有，巢狀的 shell 不會重複加
-	rc=
-	relogin=
-	case ":$PATH:" in
-	*":$dir:"*) ;;
+	# 6. PATH：之後新開的 zsh 與 bash 都要找得到。只看設定檔，不看這個終端機的 PATH：這裡有，不代表新開的也有（REL-D6）。
+	# 寫的那一行自己先看 PATH 裡有沒有，巢狀的 shell 不會重複加。
+	if [ "$dir" = "$HOME/.local/bin" ]; then
+		p='$HOME/.local/bin'
+	else
+		p=$dir
+	fi
+	line="case \":\$PATH:\" in *\":$p:\"*) ;; *) export PATH=\"$p:\$PATH\" ;; esac $MARK"
+	wrote=
+	unwritten=
+	login=${SHELL:-}
+	login=${login##*/}
+	again=開新的終端機 # 怎樣才會讀到：.zshenv 與 .bashrc 每個新終端機都讀，.profile 只有登入時讀
+	# zsh 每次啟動都讀 .zshenv。現在沒裝 zsh 也寫，之後才裝的不必重跑。
+	add_path "$HOME/.zshenv"
+	# bash 登入時讀的 .profile 本來就會加時不寫：.profile 先載入 .bashrc、再自己加一次，PATH 會有兩個相同的項目
+	# （M6-A-r1#2）。有 .bash_profile 或 .bash_login 時，bash 不讀 .profile。
+	if [ "$login" = bash ] || exists "$HOME/.bashrc"; then
+		if [ -e "$HOME/.bash_profile" ] || [ -e "$HOME/.bash_login" ] || ! profile_adds; then
+			add_path "$HOME/.bashrc"
+		elif [ "$login" = bash ]; then
+			again=重新登入
+		fi
+	fi
+	case $login in
+	bash | zsh) ;;
 	*)
-		case ${SHELL:-} in
-		*/bash) rc=$HOME/.bashrc ;;
-		*/zsh) rc=$HOME/.zshrc ;;
-		*) rc=$HOME/.profile ;;
-		esac
-		if [ "$dir" = "$HOME/.local/bin" ]; then
-			p='$HOME/.local/bin'
-		else
-			p=$dir
-		fi
-		line="case \":\$PATH:\" in *\":$p:\"*) ;; *) export PATH=\"$p:\$PATH\" ;; esac"
-		if profile_adds; then
-			relogin=1
-			rc=
-		elif ! { [ -f "$rc" ] && grep -qF "$MARK" "$rc"; }; then
-			if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then
-				printf '\n' >>"$rc"
-			fi
-			printf '%s %s\n' "$line" "$MARK" >>"$rc"
-		fi
+		profile_adds || add_path "$HOME/.profile"
+		again=重新登入
 		;;
 	esac
 
@@ -530,13 +620,19 @@ install() {
 	elif [ -n "$upgraded" ]; then
 		say "這次是升級：daemon 已先停止、換檔後重新啟動；資料沒有動。"
 	fi
-	if [ -n "$rc" ]; then
-		say "已在 $rc 加入 PATH 設定；開新的終端機就能用，或先在這個終端機執行："
-		say "  export PATH=\"$dir:\$PATH\""
-	elif [ -n "$relogin" ]; then
-		say "重新登入後就能用（登入時 ~/.profile 會把 $dir 加進 PATH），或先在這個終端機執行："
-		say "  export PATH=\"$dir:\$PATH\""
+	if [ -n "$wrote" ]; then
+		printf '已在這些設定檔加入 PATH 設定：\n%s' "$wrote"
 	fi
+	if [ -n "$unwritten" ]; then
+		printf '這些設定檔寫不進去：\n%s請自行在檔案最後加上這一行：\n  %s\n' "$unwritten" "$line" >&2
+	fi
+	case ":$PATH:" in
+	*":$dir:"*) ;;
+	*)
+		say "這個終端機還找不到 null：請$again，或先在這裡執行："
+		say "  export PATH=\"$dir:\$PATH\""
+		;;
+	esac
 	if [ -n "$left" ]; then
 		printf '以下舊版項目沒能清掉，請自行移除：\n%s' "$left" >&2
 	fi
@@ -572,7 +668,7 @@ uninstall() {
 		removing=1
 		stop_running null
 		if [ -f "$(unit_file null)" ] && [ -x "$dir/null" ]; then
-			"$dir/null" service uninstall </dev/null || die "無法移除服務檔 $(unit_file null)"
+			with "$dir/null" service uninstall </dev/null || die "無法移除服務檔 $(unit_file null)"
 			reload_units
 		fi
 		restart=
@@ -583,10 +679,15 @@ uninstall() {
 			fi
 		done
 	fi
-	for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+	for rc in $RC_FILES; do
+		rc=$HOME/$rc
 		if [ -f "$rc" ] && grep -qF "$MARK" "$rc"; then
-			edit_rc "$rc" "/$MARK/d"
+			edit_rc "$rc" "/$MARK/d" || continue
 			say "已從 $rc 移除 PATH 設定"
+			# 安裝時建立的 .zshenv 刪完是空的，不留；連結是用戶自己放的，不動。
+			if [ "$rc" = "$HOME/.zshenv" ] && [ ! -s "$rc" ] && [ ! -L "$rc" ]; then
+				rm -f "$rc" 2>/dev/null || true
+			fi
 		fi
 	done
 	if [ -n "$left" ]; then

@@ -16,7 +16,8 @@ curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/insta
 ```
 
 - 不用 sudo，裝到 `~/.local/bin`（可用 `NULL_INSTALL_DIR` 換成別的絕對路徑）。
-- `~/.local/bin` 不在 PATH 時，會在 shell 設定檔（bash 是 `~/.bashrc`、zsh 是 `~/.zshrc`、其他是 `~/.profile`）加一行帶 `# null-install` 標記的 PATH 設定，開新的終端機就能用。Debian、Ubuntu 預設的 `~/.profile` 登入時本來就會把 `~/.local/bin` 加進 PATH，這時不另外寫，重新登入就能用。
+- 之後新開的 zsh 與 bash 都能直接執行 `null`：安裝程式會在設定檔加一行帶 `# null-install` 標記的 PATH 設定，zsh 寫 `~/.zshenv`（還沒裝 zsh 也會寫），bash 寫 `~/.bashrc`，登入 shell 是其他種類時另外寫 `~/.profile`。Debian、Ubuntu 預設的 `~/.profile` 登入時本來就會把 `~/.local/bin` 加進 PATH，這時 bash 不另外寫，重新登入就能用。
+- 裝好後新開的終端機找不到 `null` 時，重跑一次安裝就會補上，不會重複加。
 - 下載後先用 `SHA256SUMS` 核對，再試跑一次；核對不符、這台系統跑不起來、PATH 上已經有別處的 `null` 或 0.1.x、或安裝目錄裡有你自己的同名 `null` 時都會中止，不動目前的安裝。
 - 需要 `curl`、`tar`、`sha256sum`。
 
@@ -30,12 +31,12 @@ null
 
 ## 升級
 
-重跑安裝那一行。daemon 在跑時會先停、換檔、再用原本的方式啟動；資料不動。
+重跑安裝那一行。daemon 在跑時會先停、換檔、再用原本的方式啟動；資料不動。從 `ssh` 或排程這類環境升級也可以；真的連不到執行中的 daemon 時，會在換檔前中止並說明。
 
 指定版本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh -s -- --version v0.2.1
 ```
 
 ### 從 0.1.x 升級
@@ -53,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/insta
 curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh -s -- --uninstall
 ```
 
-會停 daemon、移除開機服務（有裝的話）、刪掉兩支執行檔與 PATH 設定。資料（`~/.local/share/null`）與設定（`~/.config/null`）會保留，要刪請自己刪。
+會停 daemon、移除開機服務（有裝的話）、刪掉兩支執行檔與設定檔裡的那一行 PATH 設定。資料（`~/.local/share/null`）與設定（`~/.config/null`）會保留，要刪請自己刪。
 
 用 `NULL_INSTALL_DIR` 裝在別處時，請用安裝結尾印出的移除指令（會帶上同一個目錄）；沒帶的話，會移除 PATH 上找到的那一份。
 
