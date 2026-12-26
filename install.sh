@@ -1,5 +1,5 @@
 #!/bin/sh
-# null 安裝腳本（Linux x86_64、aarch64；REL-3）
+# null 安裝腳本（Linux x86_64、aarch64）
 #
 #   安裝或升級：curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh
 #   指定版本：  curl -fsSL …/install.sh | sh -s -- --version v0.2.0
@@ -11,18 +11,17 @@
 #   NULL_INSTALL_DIR    安裝目錄（絕對路徑），預設 ~/.local/bin；移除時沒給就先看預設位置，再看 PATH 上的 null
 #   NULL_DOWNLOAD_BASE  下載來源（測試與鏡像用）：讀 <base>/LATEST 與 <base>/<tag>/<檔名>
 #
-# 這個檔會在 macOS 的 /bin/sh（bash 3.2）執行：變數後面緊接中文時要寫 ${名稱}，不然中文的位元組會被當成變數名稱。
+# 不用 sudo。升級時資料（~/.local/share/null）與設定（~/.config/null）不動；從改名前的舊版升級時改名到新位置，失敗會改回去。
 #
-# 不用 sudo。升級時資料（~/.local/share/null）與設定（~/.config/null）不動；從改名前的舊版升級時，把舊名的設定、資料、
-# 狀態目錄改名到新位置，中途失敗會改回去並重新啟動舊版（REN-3）。
+# 在 macOS 的 /bin/sh（bash 3.2）也要能執行：變數後面緊接中文時要寫 ${名稱}，不然中文的位元組會被當成變數名稱。
 
 set -eu
 
 REPO=kuanfu0430/null-releases
 MARK='# null-install'
-# 可能有標記行的設定檔（在 $HOME 底下）。.zshrc 是 0.2.0 最初的安裝腳本與改名前的舊版寫的，現在 zsh 寫 .zshenv。
+# 可能有標記行的設定檔。現在 zsh 寫 .zshenv；.zshrc 是舊版寫的，移除時仍要清。
 RC_FILES='.zshenv .zshrc .bashrc .profile'
-# 改名前的產品名，只給搬移用；其他地方一律用 $OLD（cargo xtask check-rename 只放行這一行）。
+# 改名前的產品名：其他地方一律用 $OLD，cargo xtask check-rename 只放行這一行。
 OLD=nullclaw
 SCRIPT_URL=https://raw.githubusercontent.com/$REPO/main/install.sh
 FONT=NullRetro-Regular.ttf
@@ -42,6 +41,7 @@ finished=   # 正常結束，或已經說明過失敗原因
 removing=   # 正在解除安裝（中途結束時不還原，請用戶重跑）
 left=       # 沒能清掉的舊版項目
 via=        # 用哪一種環境找到 daemon 的（見 with）；空的是目前的環境
+idle=       # --if-idle：有工作在跑就不停 daemon，也不換檔
 writing=    # 正在寫的同目錄暫存檔；換好或刪掉就清空
 
 say() {
@@ -53,7 +53,7 @@ die() {
 	exit 1
 }
 
-# 結束時（含中止、訊號）：沒做完就收拾，再刪掉暫存檔與暫存目錄。結束碼是主流程的，收拾時的失敗只說明，不能改掉它。
+# 結束碼是主流程的：收拾時的失敗只說明，不能改掉它。
 cleanup() {
 	code=$?
 	set +e
@@ -66,7 +66,6 @@ cleanup() {
 	exit "$code"
 }
 
-# 刪掉換檔中途留下的暫存檔 $writing；還沒建立的（例如目錄進不去）不算。
 discard() {
 	if [ -n "$writing" ] && exists "$writing"; then
 		rm -f "$writing" 2>/dev/null || say "null 安裝：暫存檔沒能刪除：$writing" >&2
@@ -74,7 +73,7 @@ discard() {
 	writing=
 }
 
-# <來源> <目的地> <權限>：同目錄先寫暫存檔再改名，讀的人不會看到寫一半的檔。
+# 先寫暫存檔再改名，讀的人不會看到寫一半的檔。
 replace() {
 	writing=${2%/*}/.${2##*/}.new.$$
 	if cp "$1" "$writing" && chmod "$3" "$writing" && mv -f "$writing" "$2"; then
@@ -89,7 +88,6 @@ exists() {
 	[ -e "$1" ] || [ -L "$1" ]
 }
 
-# <名稱>：systemd user 服務的 unit 檔（`<名稱> service install` 產生的位置）。
 unit_file() {
 	case ${XDG_CONFIG_HOME:-} in
 	/*) printf '%s\n' "$XDG_CONFIG_HOME/systemd/user/$1.service" ;;
@@ -97,8 +95,7 @@ unit_file() {
 	esac
 }
 
-# <指令…>：用 $via 的環境執行。socket 與 systemd user 的位置都看 XDG_RUNTIME_DIR，而這個腳本可能從沒有它的環境執行（cron、
-# `ssh 主機 '…'`），daemon 當初也可能是從那種環境啟動的（ARC-D31）。
+# socket 與 systemd user 的位置都看 XDG_RUNTIME_DIR，從 cron、`ssh 主機 '…'` 執行時沒有它，所以要照 $via 的環境。
 with() {
 	case $via in
 	run) env XDG_RUNTIME_DIR="/run/user/$(id -u)" "$@" ;;
@@ -107,13 +104,11 @@ with() {
 	esac
 }
 
-# <名稱>：這個 HOME 的資料庫鎖（ARC-1）。
 lock_file() {
 	printf '%s\n' "$HOME/.local/share/$1/${1}d.lock"
 }
 
-# <名稱>：這個 HOME 的 daemon 裝成 systemd user 服務、而且正在執行。systemd 只有一份，同名的服務可能是別的 HOME 的（這裡也有
-# unit 檔，但 systemd 讀的不是這一份），所以要看它的主程序是不是開著這個 HOME 的鎖檔。是的話記下 $pid。
+# 同名的服務可能是別的 HOME 的，所以要看它的主程序是不是開著這個 HOME 的鎖檔。是的話記下 $pid。
 service_active() {
 	[ -f "$(unit_file "$1")" ] &&
 		command -v systemctl >/dev/null 2>&1 &&
@@ -130,18 +125,16 @@ service_active() {
 	return 1
 }
 
-# 單引號包起來，給印出的指令用。
 quote() {
 	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# 登入時 ~/.profile 自己就會把 ~/.local/bin 加進 PATH（Debian、Ubuntu 的預設 .profile）；註解與標記行不算。
+# Debian、Ubuntu 預設的 .profile 自己會把 ~/.local/bin 加進 PATH。
 profile_adds() {
 	[ "$dir" = "$HOME/.local/bin" ] && [ -f "$HOME/.profile" ] &&
 		sed "/^[[:space:]]*#/d; /$MARK/d" "$HOME/.profile" 2>/dev/null | grep -q '[.]local/bin'
 }
 
-# <設定檔>：還沒有標記行就加上 $line。寫不進去時不中止，記下來最後說明。
 add_path() {
 	if [ -f "$1" ] && grep -qF "$MARK" "$1" 2>/dev/null; then
 		return 0
@@ -157,11 +150,10 @@ add_path() {
 	fi
 }
 
-# <名稱>：這個安裝目錄的程式連得到這個 HOME 的 daemon。socket 的位置可能和別的 HOME 共用（相同的 XDG_RUNTIME_DIR、/run/user
-# 底下），連到的不一定是自己的，所以一律核對它用的資料庫；不是自己的不能去停它（REL-D7）。是的話記下 $pid。
+# socket 的位置可能和別的 HOME 共用，所以要核對連到的 daemon 用的資料庫；不是自己的不能去停它。是的話記下 $pid。
 daemon_running() {
 	[ -x "$dir/$1" ] || return 1
-	seen=$(with "$dir/$1" daemon status </dev/null 2>/dev/null) || return 1
+	seen=$(with timeout 15 "$dir/$1" daemon status </dev/null 2>/dev/null) || return 1
 	pid=$(printf '%s\n' "$seen" | sed -n 's/^pid //p')
 	db=$(printf '%s\n' "$seen" | sed -n 's/^db //p')
 	if [ -z "$db" ]; then # 沒有印資料庫的無從核對，只認目前環境連到的
@@ -171,8 +163,7 @@ daemon_running() {
 	[ "$db" = "$HOME/.local/share/$1/$1.db" ] || [ "$db" -ef "$HOME/.local/share/$1/$1.db" ]
 }
 
-# <名稱>：找這個 HOME 執行中的 daemon，依序用目前的環境、/run/user/<uid>、沒有 XDG_RUNTIME_DIR 三種試。找到時記下 $via、$pid 與
-# 啟動方式 $mode。先找服務：0.2.1 起的 null 不管哪種環境都連得到 daemon（ARC-D31），連得到不代表這個環境也找得到 systemd。
+# 先找服務：連得到 daemon，不代表這個環境也找得到 systemd。找到時記下 $via、$pid 與 $mode。
 reach() {
 	prev=$via
 	for mode in service cli; do
@@ -191,28 +182,27 @@ reach() {
 	return 1
 }
 
-# <鎖檔>：還有程序握著它。
 locked() {
 	[ -f "$1" ] && command -v flock >/dev/null 2>&1 && ! flock -n "$1" true
 }
 
-# <名稱>：資料庫鎖還被握著，也就是這個 HOME 的 daemon 還在，不管連不連得到（ARC-1）。
 held() {
 	locked "$(lock_file "$1")"
 }
 
-# 停機前記下的 daemon（$pid、$exe）還在不在。比對執行檔，避免 PID 被別的程序重用。
+# 比對執行檔，避免 PID 被別的程序重用。
 alive() {
 	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$exe" ]
 }
 
-# <名稱>：停掉執行中的 daemon。停下來沒有，看程序是不是真的退出，不看停機指令的結束碼（daemon 收尾時，回應可能送不出來）。
-# 從下指令前就記下啟動方式，之後不論怎麼中止，都會把它啟動回來。
+# 看程序是不是真的退出，不看停機指令的結束碼：daemon 收尾時，回應可能送不出來。
+# 下指令前就記下啟動方式，之後不論怎麼中止，都會把它啟動回來。
 stop_running() {
 	[ -x "$dir/$1" ] || return 0
 	if ! reach "$1"; then
 		held "$1" || return 0
-		# 還在跑，但三種環境都連不到（例如 socket 檔被刪）。0.2.1 起的 null 會照鎖檔找到它、用訊號停掉；舊的做不到，就不能換檔。
+		[ -z "$idle" ] || die "連不上執行中的 daemon，無法確認有沒有工作在跑，沒有更新。要直接更新請執行 null update --force"
+		# 還在跑但連不到（例如 socket 檔被刪）：新版會照鎖檔用訊號停掉它，舊版做不到，就不能換檔。
 		say "停止連不上的 daemon…"
 		timeout 120 "$dir/$1" daemon stop </dev/null >/dev/null 2>&1 && ! held "$1" ||
 			die "daemon 還在執行，但從這個終端機連不到它；請在原本啟動它的環境執行 $1 daemon stop，再重新執行這個腳本。目前的安裝沒有動"
@@ -224,10 +214,14 @@ stop_running() {
 	was=$1
 	restart=$mode
 	stopped=1
+	if [ -n "$idle" ]; then
+		with timeout 60 "$dir/$1" daemon stop-if-idle </dev/null >/dev/null ||
+			die "沒有更新。請等工作做完再試，或執行 null update --force 直接更新"
+	fi
 	if [ "$mode" = service ]; then
 		say "停止 daemon（systemd user 服務 $1.service）…"
 		with timeout 120 systemctl --user stop "$1.service" </dev/null >/dev/null 2>&1 || stopped=
-	else
+	elif [ -z "$idle" ]; then
 		say "停止執行中的 daemon…"
 		with timeout 120 "$dir/$1" daemon stop </dev/null >/dev/null 2>&1 || stopped=
 	fi
@@ -240,7 +234,6 @@ stop_running() {
 	done
 }
 
-# 照停機前的方式啟動 $was；已經在跑就不必。
 start_again() {
 	[ -n "$restart" ] || return 0
 	[ -z "$committed" ] || was=null
@@ -255,7 +248,6 @@ start_again() {
 	[ -n "$started" ]
 }
 
-# <設定檔> <sed 指令>：改寫 shell 設定檔（保留原檔的權限與連結）。寫不進去就記下來，回傳失敗。
 edit_rc() {
 	edited=1
 	if ! { sed "$2" "$1" >"$1.null.$$" && cat "$1.null.$$" >"$1"; } 2>/dev/null; then
@@ -266,7 +258,6 @@ edit_rc() {
 	[ -n "$edited" ]
 }
 
-# 可能有舊版目錄的上層：設定、資料、狀態（log 可用 XDG_STATE_HOME 換位置）。只列還有舊名目錄的。
 old_bases() {
 	set -- "$HOME/.config" "$HOME/.local/share" "$HOME/.local/state"
 	case ${XDG_STATE_HOME:-} in
@@ -280,12 +271,11 @@ old_bases() {
 	done
 }
 
-# 有沒有要搬的舊版：舊程式還在，或只剩舊名的目錄、新版還沒裝過。
 old_version() {
 	[ -e "$dir/$OLD" ] || { [ ! -e "$dir/null" ] && [ -n "$(old_bases)" ]; }
 }
 
-# $dir 裡的 null 不是這個腳本裝的。安裝時先放 nulld、移除時最後刪 nulld，所以自己裝的一定有 nulld，裝到一半也是。
+# 安裝時先放 nulld、移除時最後刪 nulld，所以自己裝的一定有 nulld，裝到一半也是。
 foreign() {
 	for b in null nulld; do
 		if exists "$dir/$b" && [ ! -f "$dir/$b" ]; then
@@ -295,7 +285,7 @@ foreign() {
 	exists "$dir/null" && ! exists "$dir/nulld"
 }
 
-# 舊服務檔是不是 $dir 裡的舊版裝的：有標記，而且 ExecStart 指向它（含特殊字元時有引號與跳脫）。
+# ExecStart 含特殊字元時有引號與跳脫。
 unit_ours() {
 	grep -qF "$OLD-managed" "$1" || return 1
 	run=$(sed -n '/^ExecStart=/{
@@ -311,7 +301,6 @@ q
 	[ "$run" = "$dir/${OLD}d" ] || [ "$run" -ef "$dir/${OLD}d" ]
 }
 
-# 搬移前的檢查，不通過就中止，舊版不動。
 check_migration() {
 	pairs=
 	while IFS= read -r up; do
@@ -321,8 +310,7 @@ check_migration() {
 	done <<EOF
 $(old_bases)
 EOF
-	# 同一個目錄裡有兩套資料庫（例如自己搬了目錄，又先用新版開過）。改名時主檔最後才改，所以只要 null.db 在，
-	# 還留著的舊名檔就不是改到一半，而是另一套。
+	# 改名時主檔最後才改，所以只要 null.db 在，還留著的舊名檔就不是改到一半，而是另一套資料庫。
 	for d in "$HOME/.local/share/$OLD" "$HOME/.local/share/null"; do
 		for s in '' -wal -shm; do
 			if exists "$d/$OLD.db$s" && { exists "$d/null.db" || exists "$d/null.db$s"; }; then
@@ -345,14 +333,13 @@ EOF
 	fi
 }
 
-# <舊路徑> <新路徑>：改名並記下來，還原時照相反的順序改回去。目的地已經有東西就不動。
 move() {
 	! exists "$2" || die "$2 已經存在，沒有覆蓋"
 	moves="$1$nl$2$nl$moves"
 	mv "$1" "$2" || die "無法把 $1 改名成 $2"
 }
 
-# <資料目錄>：資料庫連同 -wal、-shm 一起改名（舊版當掉時，最後幾筆還在 -wal 裡，REN-D2）。主檔最後才改。
+# -wal、-shm 要一起改名：舊版當掉時，最後幾筆還在 -wal 裡。主檔最後才改。
 rename_db() {
 	for s in -wal -shm ''; do
 		if exists "$1/$OLD.db$s"; then
@@ -361,7 +348,7 @@ rename_db() {
 	done
 }
 
-# 舊名的設定、資料、狀態目錄改名到新位置。資料庫先在舊目錄裡改好名，再搬目錄：新位置一出現就是完整的一套。
+# 資料庫先在舊目錄裡改好名，再搬目錄：新位置一出現就是完整的一套。
 migrate_data() {
 	rename_db "$HOME/.local/share/$OLD"
 	while IFS= read -r up; do
@@ -374,7 +361,7 @@ EOF
 	rename_db "$HOME/.local/share/null" # 目錄先前就搬過來了、只差檔名
 }
 
-# 提交前中止：拿掉這次裝的服務檔與程式，把改過的名稱照相反的順序改回去。
+# 提交前中止：把改過的名稱照相反的順序改回去。
 undo() {
 	if [ -n "$unit_added" ]; then
 		with "$dir/null" service uninstall </dev/null >/dev/null 2>&1 || true
@@ -396,7 +383,7 @@ EOF
 	[ -z "$stuck" ]
 }
 
-# 沒做完就結束：提交前還原，提交後往前走；原本在跑的 daemon 都要啟動回來。解除安裝不還原，照實說明做到哪裡。
+# 提交前還原，提交後往前走；原本在跑的 daemon 都要啟動回來。解除安裝不還原。
 settle() {
 	if [ -n "$removing" ]; then
 		if [ -z "$restart" ] && held null; then
@@ -433,22 +420,20 @@ reload_units() {
 	fi
 }
 
-# <路徑…>：刪掉舊版的檔案，刪不掉的記下來。
 drop() {
 	for f; do
 		rm -f "$f" 2>/dev/null || left="$left  $f$nl"
 	done
 }
 
-# 新版已就位：清掉舊服務檔、執行期檔案、PATH 標記，最後才刪舊程式（重跑時靠它認出還沒清完）。失敗就記下來，繼續往前。
+# 最後才刪舊程式：重跑時靠它認出還沒清完。失敗就記下來，繼續往前。
 remove_old() {
 	unit=$(unit_file "$OLD")
 	if exists "$unit"; then
 		with "$dir/$OLD" service uninstall </dev/null >/dev/null 2>&1 || left="$left  $unit$nl"
 		reload_units
 	fi
-	# 舊 daemon 停止後還留著 socket 鎖；沒有 XDG_RUNTIME_DIR 時 socket 在狀態目錄，已跟著改名。自己的已經停了，socket 鎖還被握著
-	# 就是別的 HOME 正在用同一個位置，不能刪。
+	# 自己的已經停了，socket 鎖還被握著就是別的 HOME 正在用同一個位置，不能刪。
 	run=${XDG_RUNTIME_DIR:-$HOME/.local/state}/$OLD
 	drop "$HOME/.local/share/null/${OLD}d.lock" "$HOME/.local/state/null/${OLD}d.sock" "$HOME/.local/state/null/${OLD}d.sock.lock"
 	if ! locked "$run/${OLD}d.sock.lock"; then
@@ -468,7 +453,6 @@ remove_old() {
 	drop "$dir/${OLD}d" "$dir/$OLD"
 }
 
-# 整理 $tag 的寫法（可以不帶 v）；不是版本就中止。
 check_tag() {
 	tag=$(printf '%s' "$tag" | tr -d '[:space:]')
 	case $tag in
@@ -481,7 +465,6 @@ check_tag() {
 	die "版本格式不對：${tag}（例如 v0.2.0）"
 }
 
-# 決定版本 $tag 與下載位置 $assets。
 find_release() {
 	if [ -n "${NULL_DOWNLOAD_BASE:-}" ]; then
 		base=${NULL_DOWNLOAD_BASE%/}
@@ -501,17 +484,15 @@ find_release() {
 	fi
 }
 
-# 下載這一版的 SHA256SUMS 到暫存目錄。
 fetch_sums() {
 	curl -fsSL -o "$tmp/SHA256SUMS" "$assets/SHA256SUMS" || die "下載失敗：$assets/SHA256SUMS"
 }
 
-# <檔名>：SHA256SUMS 裡的值；沒有列就是空的。
 listed() {
 	awk -v f="$1" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS"
 }
 
-# <檔案>：算 SHA256。舊的 macOS 只有 shasum。
+# 舊的 macOS 只有 shasum。
 sha256() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1"
@@ -520,7 +501,6 @@ sha256() {
 	fi | awk '{ print $1 }'
 }
 
-# 使用者的字型目錄。
 font_dir() {
 	if [ "$(uname -s)" = Darwin ]; then
 		printf '%s\n' "$HOME/Library/Fonts"
@@ -532,7 +512,7 @@ font_dir() {
 	esac
 }
 
-# 已經有 Null Retro：在使用者的字型目錄，或裝在別處（系統層級）但查得到。/Library/Fonts 是 macOS 的，那裡通常沒有 fc-list。
+# /Library/Fonts 是 macOS 的，那裡通常沒有 fc-list。
 has_font() {
 	exists "$fonts/$FONT" || exists "/Library/Fonts/$FONT" ||
 		[ -n "$(fc-list 'Null Retro' family </dev/null 2>/dev/null)" ]
@@ -544,7 +524,6 @@ update_font_cache() {
 	fi
 }
 
-# 下載、核對、放好字型（$tmp 裡要先有 SHA256SUMS）。失敗時把原因寫在 $why，不留下檔案。
 fetch_font() {
 	say "下載終端機字型 Null Retro…"
 	if ! curl -fsSL --connect-timeout 20 --max-time 300 -o "$tmp/$FONT" "$assets/$FONT"; then
@@ -563,7 +542,6 @@ fetch_font() {
 }
 
 install() {
-	# 1. 平台與必要的指令
 	os=$(uname -s) || die "缺少必要的指令： uname（請先安裝）"
 	case $os in
 	Linux) ;;
@@ -585,7 +563,6 @@ install() {
 	*) die "目前只支援 x86_64 與 aarch64（arm64），這台是 $arch" ;;
 	esac
 
-	# 2. 版本與下載來源
 	find_release
 	pkg=null-$tag-$target.tar.gz
 
@@ -603,12 +580,10 @@ install() {
 		[ -f "$tmp/pkg/$b" ] || die "壓縮檔裡缺少 ${b}，已中止"
 	done
 
-	# 3. 先在暫存目錄跑一次
 	chmod 755 "$tmp/pkg/null" "$tmp/pkg/nulld"
 	"$tmp/pkg/nulld" --version </dev/null >/dev/null 2>&1 ||
 		die "這台系統不支援（需要 glibc 2.28 以上），已中止；目前的安裝沒有動"
 
-	# 4. PATH 上別處的 null 或舊版（避免同時存在兩份）
 	here=$(cd "$dir" 2>/dev/null && pwd -P) || here=$dir
 	others=
 	old_ifs=$IFS
@@ -633,11 +608,12 @@ install() {
 		die "請先移除它們（或從 PATH 拿掉），再重新安裝，避免同時存在兩份；要直接升級其中一份，用 NULL_INSTALL_DIR 指定它的目錄。目前的安裝沒有動"
 	fi
 
+	first=1
+	! exists "$dir/null" || first=
 	if foreign; then
 		die "$dir 裡已經有 null，但不是這個腳本裝的：$dir/null；請先移走或改名，或用 NULL_INSTALL_DIR 換一個安裝目錄。目前的安裝沒有動"
 	fi
 
-	# 5. 安裝；原本的 daemon 在跑就是升級：停、換、用原本的方式啟動。有改名前的舊版時，換檔前先把資料搬到新名稱
 	moved=
 	if old_version; then
 		check_migration
@@ -654,7 +630,7 @@ install() {
 	for b in nulld null; do
 		replace "$tmp/pkg/$b" "$dir/$b" 755 || die "無法寫入 $dir/${b}；處理後重跑安裝"
 	done
-	# 舊版裝成服務的：先裝好新服務檔才算提交，之後才移除舊的，任何時候都至少有一份有效的服務檔
+	# 先裝好新服務檔才算提交，之後才移除舊的：任何時候都至少有一份有效的服務檔。
 	if [ -n "$moved" ] && exists "$(unit_file "$OLD")"; then
 		exists "$(unit_file null)" || unit_added=1
 		with "$dir/null" service install </dev/null >/dev/null || die "無法把新版裝成服務"
@@ -672,8 +648,7 @@ install() {
 		esac
 	fi
 
-	# 6. PATH：之後新開的 zsh 與 bash 都要找得到。只看設定檔，不看這個終端機的 PATH：這裡有，不代表新開的也有（REL-D6）。
-	# 寫的那一行自己先看 PATH 裡有沒有，巢狀的 shell 不會重複加。
+	# 只看設定檔，不看這個終端機的 PATH：這裡有，不代表新開的也有。
 	if [ "$dir" = "$HOME/.local/bin" ]; then
 		p='$HOME/.local/bin'
 	else
@@ -685,10 +660,9 @@ install() {
 	login=${SHELL:-}
 	login=${login##*/}
 	again=開新的終端機 # 怎樣才會讀到：.zshenv 與 .bashrc 每個新終端機都讀，.profile 只有登入時讀
-	# zsh 每次啟動都讀 .zshenv。現在沒裝 zsh 也寫，之後才裝的不必重跑。
+	# 現在沒裝 zsh 也寫，之後才裝的不必重跑。
 	add_path "$HOME/.zshenv"
-	# bash 登入時讀的 .profile 本來就會加時不寫：.profile 先載入 .bashrc、再自己加一次，PATH 會有兩個相同的項目
-	# （M6-A-r1#2）。有 .bash_profile 或 .bash_login 時，bash 不讀 .profile。
+	# bash 登入時讀的 .profile 本來就會加時不寫，不然 PATH 會有兩個相同的項目。有 .bash_profile 或 .bash_login 時，bash 不讀 .profile。
 	if [ "$login" = bash ] || exists "$HOME/.bashrc"; then
 		if [ -e "$HOME/.bash_profile" ] || [ -e "$HOME/.bash_login" ] || ! profile_adds; then
 			add_path "$HOME/.bashrc"
@@ -704,7 +678,6 @@ install() {
 		;;
 	esac
 
-	# 7. 終端機字型：沒有才裝，裝不成也不影響安裝（20 FC-5）。舊版的發行檔沒有附，就略過
 	font=
 	fonts=$(font_dir)
 	if [ -n "$(listed "$FONT")" ] && ! has_font; then
@@ -715,7 +688,6 @@ install() {
 		fi
 	fi
 
-	# 8. 結果
 	version=$("$dir/null" --version </dev/null 2>/dev/null) || version="null $tag"
 	say ""
 	say "已安裝 $version 到 $dir"
@@ -754,8 +726,7 @@ install() {
 		;;
 	failed) say "終端機字型 Null Retro 沒有裝成：${why}。不影響 null；重跑安裝會再試一次。" >&2 ;;
 	esac
-	say "下一步：執行 null，首次設定會帶你選 provider。"
-	# 不是預設位置時，移除指令帶上同一個目錄（M6-A-r1#1）。
+	[ -z "$first" ] || say "下一步：執行 null，首次設定會帶你選 provider。"
 	if [ "$dir" = "$HOME/.local/bin" ]; then
 		say "移除：curl -fsSL $SCRIPT_URL | sh -s -- --uninstall"
 	else
@@ -764,8 +735,7 @@ install() {
 }
 
 uninstall() {
-	# 沒指定目錄、預設位置也沒有時，照 PATH 找到的那一份（自訂目錄安裝、已照提示加入 PATH，M6-A-r1#1）：兩支執行檔
-	# 都在同一個目錄才算。
+	# 預設位置沒有時，照 PATH 找到的那一份：兩支執行檔都在同一個目錄才算。
 	if [ -z "${NULL_INSTALL_DIR:-}" ] && [ ! -e "$dir/null" ]; then
 		found=$(command -v null 2>/dev/null) || found=
 		case $found in
@@ -830,7 +800,7 @@ uninstall() {
 	say "資料與設定都保留在 $HOME/.local/share/null 與 $HOME/.config/null；不需要的話請自行刪除。"
 }
 
-# 只裝字型（--font）：給顯示畫面的那一台用，主要是 macOS，所以不檢查平台，也不碰 null、設定檔與 daemon。
+# 給顯示畫面的那一台用，主要是 macOS，所以不檢查平台，也不碰 null、設定檔與 daemon。
 install_font() {
 	command -v curl >/dev/null 2>&1 || die "缺少必要的指令： curl（請先安裝）"
 	command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
@@ -867,14 +837,18 @@ main() {
 			check_tag
 			shift
 			;;
+		--if-idle)
+			[ -z "$idle" ] || die "--if-idle 只能給一次；沒有做任何動作"
+			idle=1
+			;;
 		*) die "不認得的參數：$1（可用：--version v<x.y.z>、--uninstall、--font）" ;;
 		esac
 		shift
 	done
+	[ -z "$idle" ] || [ -z "$action" ] || die "--if-idle 只能在安裝時用；沒有做任何動作"
 	if [ "$action" = uninstall ] && [ -n "$tag" ]; then
 		die "--uninstall 不能指定版本；沒有做任何動作"
 	fi
-	# 只裝字型時和安裝目錄無關，$dir 維持空的。
 	if [ "$action" != font ]; then
 		dir=${NULL_INSTALL_DIR:-$HOME/.local/bin}
 		case $dir in
@@ -892,5 +866,5 @@ main() {
 	finished=1
 }
 
-# 整個腳本讀完才執行（`curl … | sh` 時，子程序不會讀走還沒執行的腳本內容）。
+# 整個腳本讀完才執行：`curl … | sh` 時，子程序不會讀走還沒執行的腳本內容。
 main "$@"
