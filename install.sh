@@ -4,10 +4,14 @@
 #   安裝或升級：curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh
 #   指定版本：  curl -fsSL …/install.sh | sh -s -- --version v0.2.0
 #   移除：      curl -fsSL …/install.sh | sh -s -- --uninstall
+#   只裝字型：  curl -fsSL …/install.sh | sh -s -- --font（顯示畫面的那一台用，macOS 也可以）
+#               --font 可以加 --version；--uninstall 要單獨用
 #
 # 環境變數：
 #   NULL_INSTALL_DIR    安裝目錄（絕對路徑），預設 ~/.local/bin；移除時沒給就先看預設位置，再看 PATH 上的 null
 #   NULL_DOWNLOAD_BASE  下載來源（測試與鏡像用）：讀 <base>/LATEST 與 <base>/<tag>/<檔名>
+#
+# 這個檔會在 macOS 的 /bin/sh（bash 3.2）執行：變數後面緊接中文時要寫 ${名稱}，不然中文的位元組會被當成變數名稱。
 #
 # 不用 sudo。升級時資料（~/.local/share/null）與設定（~/.config/null）不動；從改名前的舊版升級時，把舊名的設定、資料、
 # 狀態目錄改名到新位置，中途失敗會改回去並重新啟動舊版（REN-3）。
@@ -21,6 +25,7 @@ RC_FILES='.zshenv .zshrc .bashrc .profile'
 # 改名前的產品名，只給搬移用；其他地方一律用 $OLD（cargo xtask check-rename 只放行這一行）。
 OLD=nullclaw
 SCRIPT_URL=https://raw.githubusercontent.com/$REPO/main/install.sh
+FONT=NullRetro-Regular.ttf
 
 nl='
 '
@@ -37,6 +42,7 @@ finished=   # 正常結束，或已經說明過失敗原因
 removing=   # 正在解除安裝（中途結束時不還原，請用戶重跑）
 left=       # 沒能清掉的舊版項目
 via=        # 用哪一種環境找到 daemon 的（見 with）；空的是目前的環境
+writing=    # 正在寫的同目錄暫存檔；換好或刪掉就清空
 
 say() {
 	printf '%s\n' "$*"
@@ -47,15 +53,35 @@ die() {
 	exit 1
 }
 
-# 結束時（含中止、訊號）：沒做完就收拾，再刪掉暫存目錄，以及換檔中途留下的同目錄暫存檔。
+# 結束時（含中止、訊號）：沒做完就收拾，再刪掉暫存檔與暫存目錄。結束碼是主流程的，收拾時的失敗只說明，不能改掉它。
 cleanup() {
+	code=$?
+	set +e
 	trap : HUP INT TERM # 收拾到一半不再被打斷
 	[ -n "$finished" ] || settle
+	discard
 	if [ -n "$tmp" ]; then
-		rm -rf "$tmp"
+		rm -rf "$tmp" 2>/dev/null || say "null 安裝：暫存目錄沒能刪除：$tmp" >&2
 	fi
-	if [ -n "$dir" ]; then
-		rm -f "$dir/.null.new.$$" "$dir/.nulld.new.$$"
+	exit "$code"
+}
+
+# 刪掉換檔中途留下的暫存檔 $writing；還沒建立的（例如目錄進不去）不算。
+discard() {
+	if [ -n "$writing" ] && exists "$writing"; then
+		rm -f "$writing" 2>/dev/null || say "null 安裝：暫存檔沒能刪除：$writing" >&2
+	fi
+	writing=
+}
+
+# <來源> <目的地> <權限>：同目錄先寫暫存檔再改名，讀的人不會看到寫一半的檔。
+replace() {
+	writing=${2%/*}/.${2##*/}.new.$$
+	if cp "$1" "$writing" && chmod "$3" "$writing" && mv -f "$writing" "$2"; then
+		writing=
+	else
+		discard
+		return 1
 	fi
 }
 
@@ -208,7 +234,7 @@ stop_running() {
 	[ -n "$stopped$pid" ] || die "無法停止 daemon；目前的安裝沒有動"
 	n=0
 	while alive; do
-		[ "$n" -lt 100 ] || die "daemon（pid $pid）沒有在時限內停止；目前的安裝沒有動"
+		[ "$n" -lt 100 ] || die "daemon（pid ${pid}）沒有在時限內停止；目前的安裝沒有動"
 		sleep 0.2
 		n=$((n + 1))
 	done
@@ -379,11 +405,11 @@ settle() {
 			state="daemon 已停止"
 		elif start_again >&2; then
 			state="daemon 還在執行"
-			[ "$mode" != service ] || state="$state，但開機自動啟動可能已經取消"
+			[ "$mode" != service ] || state="${state}，但開機自動啟動可能已經取消"
 		else
 			state="daemon 沒有重新啟動"
 		fi
-		say "null 移除：沒有移除完（$state）；排除問題後重跑一次 --uninstall，就會繼續移除" >&2
+		say "null 移除：沒有移除完（${state}）；排除問題後重跑一次 --uninstall，就會繼續移除" >&2
 		return 0
 	fi
 	[ -n "$committed$moves$added$restart" ] || return 0
@@ -442,16 +468,116 @@ remove_old() {
 	drop "$dir/${OLD}d" "$dir/$OLD"
 }
 
+# 整理 $tag 的寫法（可以不帶 v）；不是版本就中止。
+check_tag() {
+	tag=$(printf '%s' "$tag" | tr -d '[:space:]')
+	case $tag in
+	[0-9]*) tag=v$tag ;;
+	esac
+	case $tag in
+	*[!0-9A-Za-z.+-]*) ;;
+	v[0-9]*) return 0 ;;
+	esac
+	die "版本格式不對：${tag}（例如 v0.2.0）"
+}
+
+# 決定版本 $tag 與下載位置 $assets。
+find_release() {
+	if [ -n "${NULL_DOWNLOAD_BASE:-}" ]; then
+		base=${NULL_DOWNLOAD_BASE%/}
+		latest_url=$base/LATEST
+	else
+		base=
+		latest_url=https://raw.githubusercontent.com/$REPO/main/LATEST
+	fi
+	if [ -z "$tag" ]; then
+		tag=$(curl -fsSL "$latest_url") || die "讀不到目前的版本（${latest_url}）"
+		check_tag
+	fi
+	if [ -n "$base" ]; then
+		assets=$base/$tag
+	else
+		assets=https://github.com/$REPO/releases/download/$tag
+	fi
+}
+
+# 下載這一版的 SHA256SUMS 到暫存目錄。
+fetch_sums() {
+	curl -fsSL -o "$tmp/SHA256SUMS" "$assets/SHA256SUMS" || die "下載失敗：$assets/SHA256SUMS"
+}
+
+# <檔名>：SHA256SUMS 裡的值；沒有列就是空的。
+listed() {
+	awk -v f="$1" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS"
+}
+
+# <檔案>：算 SHA256。舊的 macOS 只有 shasum。
+sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1"
+	else
+		shasum -a 256 "$1"
+	fi | awk '{ print $1 }'
+}
+
+# 使用者的字型目錄。
+font_dir() {
+	if [ "$(uname -s)" = Darwin ]; then
+		printf '%s\n' "$HOME/Library/Fonts"
+		return
+	fi
+	case ${XDG_DATA_HOME:-} in
+	/*) printf '%s\n' "${XDG_DATA_HOME%/}/fonts" ;;
+	*) printf '%s\n' "$HOME/.local/share/fonts" ;;
+	esac
+}
+
+# 已經有 Null Retro：在使用者的字型目錄，或裝在別處（系統層級）但查得到。/Library/Fonts 是 macOS 的，那裡通常沒有 fc-list。
+has_font() {
+	exists "$fonts/$FONT" || exists "/Library/Fonts/$FONT" ||
+		[ -n "$(fc-list 'Null Retro' family </dev/null 2>/dev/null)" ]
+}
+
+update_font_cache() {
+	if command -v fc-cache >/dev/null 2>&1; then
+		fc-cache "$fonts" </dev/null >/dev/null 2>&1 || true
+	fi
+}
+
+# 下載、核對、放好字型（$tmp 裡要先有 SHA256SUMS）。失敗時把原因寫在 $why，不留下檔案。
+fetch_font() {
+	say "下載終端機字型 Null Retro…"
+	if ! curl -fsSL --connect-timeout 20 --max-time 300 -o "$tmp/$FONT" "$assets/$FONT"; then
+		why="下載失敗：$assets/$FONT"
+		return 1
+	fi
+	if [ "$(sha256 "$tmp/$FONT")" != "$(listed "$FONT")" ]; then
+		why="檔案校驗不符（$FONT 的 SHA256 與 SHA256SUMS 不一致）"
+		return 1
+	fi
+	if ! mkdir -p "$fonts" 2>/dev/null || ! replace "$tmp/$FONT" "$fonts/$FONT" 644; then
+		why="無法寫入 $fonts"
+		return 1
+	fi
+	update_font_cache
+}
+
 install() {
+	# 1. 平台與必要的指令
+	os=$(uname -s) || die "缺少必要的指令： uname（請先安裝）"
+	case $os in
+	Linux) ;;
+	Darwin)
+		die "null 目前只支援 Linux，不能裝在 macOS。要在這台 Mac 裝終端機字型 Null Retro，請執行：
+  curl -fsSL $SCRIPT_URL | sh -s -- --font"
+		;;
+	*) die "目前只支援 Linux（這台是 ${os}）" ;;
+	esac
 	missing=
-	for c in curl tar uname sha256sum; do
+	for c in curl tar sha256sum; do
 		command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
 	done
-	[ -z "$missing" ] || die "缺少必要的指令：$missing（請先安裝）"
-
-	# 1. 平台
-	os=$(uname -s)
-	[ "$os" = Linux ] || die "目前只支援 Linux（這台是 $os）"
+	[ -z "$missing" ] || die "缺少必要的指令：${missing}（請先安裝）"
 	arch=$(uname -m)
 	case $arch in
 	x86_64) target=x86_64-unknown-linux-gnu ;;
@@ -460,47 +586,21 @@ install() {
 	esac
 
 	# 2. 版本與下載來源
-	if [ -n "${NULL_DOWNLOAD_BASE:-}" ]; then
-		base=${NULL_DOWNLOAD_BASE%/}
-		latest_url=$base/LATEST
-	else
-		base=
-		latest_url=https://raw.githubusercontent.com/$REPO/main/LATEST
-	fi
-	if [ -z "$want" ]; then
-		want=$(curl -fsSL "$latest_url") || die "讀不到目前的版本（$latest_url）"
-	fi
-	tag=$(printf '%s' "$want" | tr -d '[:space:]')
-	case $tag in
-	[0-9]*) tag=v$tag ;;
-	esac
-	case $tag in
-	v[0-9]*) ;;
-	*) die "版本格式不對：$tag（例如 v0.2.0）" ;;
-	esac
-	case $tag in
-	*[!0-9A-Za-z.+-]*) die "版本格式不對：$tag（例如 v0.2.0）" ;;
-	esac
-	if [ -n "$base" ]; then
-		assets=$base/$tag
-	else
-		assets=https://github.com/$REPO/releases/download/$tag
-	fi
+	find_release
 	pkg=null-$tag-$target.tar.gz
 
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/null-install.XXXXXX")
-	say "下載 null $tag（$target）…"
+	say "下載 null ${tag}（${target}）…"
 	curl -fsSL -o "$tmp/$pkg" "$assets/$pkg" || die "下載失敗：$assets/$pkg"
-	curl -fsSL -o "$tmp/SHA256SUMS" "$assets/SHA256SUMS" || die "下載失敗：$assets/SHA256SUMS"
-	expected=$(awk -v f="$pkg" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS")
-	[ -n "$expected" ] || die "SHA256SUMS 裡沒有 $pkg，已中止；目前的安裝沒有動"
-	actual=$(sha256sum "$tmp/$pkg" | awk '{ print $1 }')
-	[ "$expected" = "$actual" ] || die "檔案校驗不符（$pkg 的 SHA256 與 SHA256SUMS 不一致），已中止；目前的安裝沒有動"
+	fetch_sums
+	expected=$(listed "$pkg")
+	[ -n "$expected" ] || die "SHA256SUMS 裡沒有 ${pkg}，已中止；目前的安裝沒有動"
+	[ "$expected" = "$(sha256 "$tmp/$pkg")" ] || die "檔案校驗不符（$pkg 的 SHA256 與 SHA256SUMS 不一致），已中止；目前的安裝沒有動"
 
 	mkdir "$tmp/pkg"
 	tar -xzf "$tmp/$pkg" -C "$tmp/pkg" || die "解壓縮失敗：$pkg"
 	for b in null nulld; do
-		[ -f "$tmp/pkg/$b" ] || die "壓縮檔裡缺少 $b，已中止"
+		[ -f "$tmp/pkg/$b" ] || die "壓縮檔裡缺少 ${b}，已中止"
 	done
 
 	# 3. 先在暫存目錄跑一次
@@ -552,8 +652,7 @@ install() {
 		added="nulld null"
 	fi
 	for b in nulld null; do
-		cp "$tmp/pkg/$b" "$dir/.$b.new.$$" && chmod 755 "$dir/.$b.new.$$" && mv -f "$dir/.$b.new.$$" "$dir/$b" ||
-			die "無法寫入 $dir/$b；處理後重跑安裝"
+		replace "$tmp/pkg/$b" "$dir/$b" 755 || die "無法寫入 $dir/${b}；處理後重跑安裝"
 	done
 	# 舊版裝成服務的：先裝好新服務檔才算提交，之後才移除舊的，任何時候都至少有一份有效的服務檔
 	if [ -n "$moved" ] && exists "$(unit_file "$OLD")"; then
@@ -605,7 +704,18 @@ install() {
 		;;
 	esac
 
-	# 7. 結果
+	# 7. 終端機字型：沒有才裝，裝不成也不影響安裝（20 FC-5）。舊版的發行檔沒有附，就略過
+	font=
+	fonts=$(font_dir)
+	if [ -n "$(listed "$FONT")" ] && ! has_font; then
+		if fetch_font; then
+			font=added
+		else
+			font=failed
+		fi
+	fi
+
+	# 8. 結果
 	version=$("$dir/null" --version </dev/null 2>/dev/null) || version="null $tag"
 	say ""
 	say "已安裝 $version 到 $dir"
@@ -615,7 +725,7 @@ install() {
 		else
 			old="舊版已移除"
 		fi
-		say "已從舊版（$OLD）搬移：設定、資料、服務商登入都保留，$old。以後執行 null。"
+		say "已從舊版（${OLD}）搬移：設定、資料、服務商登入都保留，${old}。以後執行 null。"
 		say "各專案資料夾裡的 .$OLD/ 沒有動；有用到的話，請自行改名成 .null/。"
 	elif [ -n "$upgraded" ]; then
 		say "這次是升級：daemon 已先停止、換檔後重新啟動；資料沒有動。"
@@ -629,13 +739,21 @@ install() {
 	case ":$PATH:" in
 	*":$dir:"*) ;;
 	*)
-		say "這個終端機還找不到 null：請$again，或先在這裡執行："
+		say "這個終端機還找不到 null：請${again}，或先在這裡執行："
 		say "  export PATH=\"$dir:\$PATH\""
 		;;
 	esac
 	if [ -n "$left" ]; then
 		printf '以下舊版項目沒能清掉，請自行移除：\n%s' "$left" >&2
 	fi
+	case $font in
+	added)
+		say "已安裝終端機字型 Null Retro：$fonts/$FONT"
+		say "要在終端機的設定選 Null Retro 才會換。用 SSH 連到這台時，字型要裝在顯示畫面的那一台（例如你的 Mac），在那裡執行："
+		say "  curl -fsSL $SCRIPT_URL | sh -s -- --font"
+		;;
+	failed) say "終端機字型 Null Retro 沒有裝成：${why}。不影響 null；重跑安裝會再試一次。" >&2 ;;
+	esac
 	say "下一步：執行 null，首次設定會帶你選 provider。"
 	# 不是預設位置時，移除指令帶上同一個目錄（M6-A-r1#1）。
 	if [ "$dir" = "$HOME/.local/bin" ]; then
@@ -690,8 +808,19 @@ uninstall() {
 			fi
 		fi
 	done
+	fonts=$(font_dir)
+	if exists "$fonts/$FONT"; then
+		if rm -f "$fonts/$FONT" 2>/dev/null; then
+			say "已移除終端機字型 $fonts/$FONT"
+			update_font_cache
+		else
+			left="$left  $fonts/$FONT$nl"
+		fi
+	elif [ -d "$fonts" ] && [ ! -x "$fonts" ]; then
+		left="$left  ${fonts}（進不去，不知道裡面有沒有 ${FONT}）$nl"
+	fi
 	if [ -n "$left" ]; then
-		printf '以下項目沒能改寫，請自行處理：\n%s' "$left" >&2
+		printf '以下項目沒能改寫或移除，請自行處理：\n%s' "$left" >&2
 	fi
 	if [ -n "$found" ]; then
 		say "已移除 $dir 裡的 null 與 nulld。"
@@ -701,33 +830,65 @@ uninstall() {
 	say "資料與設定都保留在 $HOME/.local/share/null 與 $HOME/.config/null；不需要的話請自行刪除。"
 }
 
+# 只裝字型（--font）：給顯示畫面的那一台用，主要是 macOS，所以不檢查平台，也不碰 null、設定檔與 daemon。
+install_font() {
+	command -v curl >/dev/null 2>&1 || die "缺少必要的指令： curl（請先安裝）"
+	command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+		die "缺少必要的指令： sha256sum 或 shasum（請先安裝）"
+	fonts=$(font_dir)
+	if has_font; then
+		say "已經有 Null Retro，沒有動。"
+	else
+		find_release
+		tmp=$(mktemp -d "${TMPDIR:-/tmp}/null-install.XXXXXX")
+		fetch_sums
+		[ -n "$(listed "$FONT")" ] || die "$tag 沒有附字型（v0.5.0 起才有）"
+		fetch_font || die "字型沒有裝成：$why"
+		say "已安裝 Null Retro：$fonts/$FONT"
+	fi
+	say "要在終端機的設定選 Null Retro 才會換；已經開著的終端機可能要重開才看得到。"
+}
+
 main() {
-	action=install
-	want=
+	action=
+	tag=
 	while [ $# -gt 0 ]; do
 		case $1 in
-		--uninstall) action=uninstall ;;
+		--uninstall | --font)
+			[ -z "$action" ] || die "--uninstall 與 --font 只能選一個，而且只能給一次；沒有做任何動作"
+			action=${1#--}
+			;;
 		--version)
-			[ $# -ge 2 ] || die "--version 後面要接版本，例如 v0.2.0"
-			want=$2
+			[ -z "$tag" ] || die "--version 只能給一次；沒有做任何動作"
+			case ${2:-} in
+			'' | -*) die "--version 後面要接版本，例如 v0.2.0" ;;
+			esac
+			tag=$2
+			check_tag
 			shift
 			;;
-		*) die "不認得的參數：$1（可用：--version v<x.y.z>、--uninstall）" ;;
+		*) die "不認得的參數：$1（可用：--version v<x.y.z>、--uninstall、--font）" ;;
 		esac
 		shift
 	done
-	dir=${NULL_INSTALL_DIR:-$HOME/.local/bin}
-	case $dir in
-	/*) dir=${dir%/} ;;
-	*) die "NULL_INSTALL_DIR 要是絕對路徑" ;;
-	esac
+	if [ "$action" = uninstall ] && [ -n "$tag" ]; then
+		die "--uninstall 不能指定版本；沒有做任何動作"
+	fi
+	# 只裝字型時和安裝目錄無關，$dir 維持空的。
+	if [ "$action" != font ]; then
+		dir=${NULL_INSTALL_DIR:-$HOME/.local/bin}
+		case $dir in
+		/*) dir=${dir%/} ;;
+		*) die "NULL_INSTALL_DIR 要是絕對路徑" ;;
+		esac
+	fi
 	trap cleanup EXIT
 	trap 'exit 1' HUP INT TERM
-	if [ "$action" = uninstall ]; then
-		uninstall
-	else
-		install
-	fi
+	case $action in
+	uninstall) uninstall ;;
+	font) install_font ;;
+	*) install ;;
+	esac
 	finished=1
 }
 

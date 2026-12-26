@@ -29,6 +29,26 @@ null
 
 第一次開會帶你選 provider、登入、選預設模型與推理強度。內建 Anthropic、OpenAI、ChatGPT 訂閱、Google Gemini；其他服務商或本機模型選「新增自訂服務商」，填網址與 API key。Gemini 還沒有用真實服務測試過。daemon 會自動啟動。
 
+## 復古字型（可選）
+
+`Null Retro` 是倚天風格的 16 點陣字型，v0.5.0 起提供。不裝也能正常使用。
+
+字型要裝在顯示畫面的那一台，不是跑 null 的那一台。直接在 Linux 桌面上用時，安裝或升級 null 會自動裝好（已經有就不動）。從 Mac 或別台 Linux 用 ssh 連進來時，在那一台執行這一行，只裝字型：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh -s -- --font
+```
+
+其他裝置，或想自己裝：[下載字型檔](https://github.com/kuanfu0430/null-releases/releases/latest/download/NullRetro-Regular.ttf)。
+
+裝好後要自己在終端機的設定選字型，畫面才會換：
+
+- macOS「終端機」、iTerm2：在描述檔的文字設定選 Null Retro、字級 16，關掉反鋸齒與「東亞混淆字元較寬」（iTerm2 是 Ambiguous characters are double-width）。
+- Linux 桌面：在終端機的設定選 Null Retro、字級 12（96 DPI 時是 16 像素）。
+- 手機的 SSH App 能不能裝看 App。Linux 純文字主控台（tty）不能用，要改用 kmscon。
+- 實際測過的是 Linux 的 xfce4-terminal 與 xterm。macOS 只測過安裝字型檔，終端機的設定與畫面沒有實測；其他沒有實測。
+- 漢字字形出自標示為公有領域的 taipei16，英數出自 UNI-VGA（著作權與授權聲明在字型檔的授權欄），其餘為 null 製作。
+
 ## 升級
 
 重跑安裝那一行。daemon 在跑時會先停、換檔、再用原本的方式啟動；資料不動。從 `ssh` 或排程這類環境升級也可以；真的連不到執行中的 daemon 時，會在換檔前中止並說明。
@@ -54,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/insta
 curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/install.sh | sh -s -- --uninstall
 ```
 
-會停 daemon、移除開機服務（有裝的話）、刪掉兩支執行檔與設定檔裡的那一行 PATH 設定。資料（`~/.local/share/null`）與設定（`~/.config/null`）會保留，要刪請自己刪。
+會停 daemon、移除開機服務（有裝的話）、刪掉兩支執行檔、設定檔裡的那一行 PATH 設定與安裝時放的終端機字型。資料（`~/.local/share/null`）與設定（`~/.config/null`）會保留，要刪請自己刪。
 
 用 `NULL_INSTALL_DIR` 裝在別處時，請用安裝結尾印出的移除指令（會帶上同一個目錄）；沒帶的話，會移除 PATH 上找到的那一份。
 
