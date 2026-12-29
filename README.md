@@ -12,10 +12,14 @@ curl -fsSL https://raw.githubusercontent.com/kuanfu0430/null-releases/main/insta
 
 - 不用 sudo，裝到 `~/.local/bin`（可用 `NULL_INSTALL_DIR` 換），並在 shell 設定檔加一行 `# null-install` 的 PATH。新開的終端機找不到 `null` 時重跑一次。
 - 下載後會核對並試跑；有問題，或別處已經有 `null` 時會中止，不動目前的安裝。
-- 升級：`null update`（0.6.0 起；`--check` 只看有沒有新版），或重跑同一行。資料不動。指定版本加 `-s -- --version v0.6.1`。
+- 升級：`null update`（0.6.0 起；`--check` 只看有沒有新版），或重跑同一行。資料不動。指定版本加 `-s -- --version v0.7.0`。
 - 0.1.x 升級時會把舊名的設定、資料、登入搬過來；新位置已經有資料時會中止，請你決定留哪一份。瀏覽器要重新登入。
 
-裝好後執行 `null`，第一次會帶你登入、選服務商與模型。內建 Anthropic、OpenAI、ChatGPT 訂閱、Google Gemini（還沒有用真實服務測試過），也可以新增自訂服務商。
+裝好後執行 `null`，第一次會帶你登入、選服務商與模型。內建 Anthropic、OpenAI、ChatGPT 訂閱、Google Gemini、DeepSeek、OpenRouter、OpenCode Go、Command Code，也可以新增自訂服務商（OpenAI Chat Completions、OpenAI Responses、Anthropic、Gemini 格式）。有多種 API 格式的服務商，在 `/provider` 選。Gemini、DeepSeek、OpenRouter、OpenCode Go、Command Code 還沒有用真實服務測試過。
+
+MCP 伺服器（Streamable HTTP）在 `/mcp` 或 `/settings` 新增、修改，填網址與 API key 就能用；寫在 `config.toml` 的在畫面上只能看、開關與登入。
+
+TUI 用 `Enter` 送出；Web 用 `Ctrl+Enter`（Mac 也可以用 `⌘+Enter`）送出，`Enter` 是換行，手機按「送出」。
 
 ## 貼上
 
